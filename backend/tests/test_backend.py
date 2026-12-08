@@ -87,6 +87,84 @@ class TestTriageClassification:
         assert "low_confidence_count" in data
 
 
+class TestTriageReviewOwnership:
+    """复核回执归属：办理权限、幂等重试、认领互斥"""
+
+    def _predict(self, text: str) -> int:
+        resp = client.post("/api/triage/predict", json={"text": text})
+        assert resp.status_code == 200
+        return resp.json()["id"]
+
+    def test_review_auto_claims_and_blocks_others(self):
+        """保存即接手；未接手的值班员只读，不能改动原办理人的签名"""
+        item_id = self._predict("售后服务响应缓慢用户纷纷投诉要求退款")
+        resp = client.post(
+            f"/api/triage/{item_id}/review",
+            json={"label": "负面", "handler": "值班员-甲", "request_id": "r-1"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["owner"] == "值班员-甲"
+        # 他人提交 → 403 只读
+        resp = client.post(
+            f"/api/triage/{item_id}/review",
+            json={"label": "正面", "handler": "值班员-乙", "request_id": "r-2"},
+        )
+        assert resp.status_code == 403
+        # 原办理人按原号补核 → 放行
+        resp = client.post(
+            f"/api/triage/{item_id}/review",
+            json={"label": "负面", "handler": "值班员-甲", "request_id": "r-3"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["reviewed"] == "负面"
+
+    def test_review_idempotent_retry_same_request_id(self):
+        """故障中断后按原请求号重试：返回同一张回执，不重复入账"""
+        item_id = self._predict("新系统上线运行平稳用户反馈良好体验佳")
+        payload = {"label": "正面", "handler": "值班员-甲", "request_id": "retry-1"}
+        first = client.post(f"/api/triage/{item_id}/review", json=payload)
+        assert first.status_code == 200
+        replay = client.post(f"/api/triage/{item_id}/review", json=payload)
+        assert replay.status_code == 200
+        assert replay.json()["duplicate"] is True
+        assert replay.json()["id"] == first.json()["id"]
+        assert replay.json()["reviewed"] == first.json()["reviewed"]
+        # 同一请求号配不同标签 → 冲突拒绝
+        conflict = client.post(
+            f"/api/triage/{item_id}/review",
+            json={"label": "负面", "handler": "值班员-甲", "request_id": "retry-1"},
+        )
+        assert conflict.status_code == 409
+
+    def test_claim_is_exclusive_and_queryable(self):
+        """同时认领只有一方取得处理权，归属对他人可查"""
+        item_id = self._predict("行业展会如期举办企业展示最新技术方案")
+        resp = client.post(f"/api/triage/{item_id}/claim", json={"handler": "值班员-甲"})
+        assert resp.status_code == 200
+        assert resp.json()["held"] is True
+        # 另一方认领 → 409，只能查回执
+        resp = client.post(f"/api/triage/{item_id}/claim", json={"handler": "值班员-乙"})
+        assert resp.status_code == 409
+        # 同一办理人重复认领幂等
+        resp = client.post(f"/api/triage/{item_id}/claim", json={"handler": "值班员-甲"})
+        assert resp.status_code == 200
+        # 归属可查：单条与清单都带 owner
+        resp = client.get(f"/api/triage/{item_id}")
+        assert resp.status_code == 200
+        assert resp.json()["owner"] == "值班员-甲"
+        resp = client.get("/api/triage/recent")
+        row = next(i for i in resp.json()["items"] if i["id"] == item_id)
+        assert row["owner"] == "值班员-甲"
+
+    def test_review_without_handler_keeps_compatible(self):
+        """兼容旧客户端：不带办理人的复核仍可入账"""
+        item_id = self._predict("季度财报发布营收符合市场预期整体平稳")
+        resp = client.post(f"/api/triage/{item_id}/review", json={"label": "中性"})
+        assert resp.status_code == 200
+        assert resp.json()["reviewed"] == "中性"
+        assert resp.json()["owner"] is None
+
+
 class TestSeedData:
     """示例数据测试"""
 

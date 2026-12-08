@@ -24,20 +24,23 @@ export async function api(path, data) {
   }
   return response.json();
 }
-export function action(element, event, fn) {
-  let busy = false;
+export function action(element, event, fn, key) {
+  // key 可选：提供时按业务键（如记录编号）各自防重，
+  // 甲的请求在途不阻塞乙的提交，只拦截同一笔的重复点击。
+  const busy = new Set();
   element.addEventListener(event, async (e) => {
     e.preventDefault();
-    if (busy) return;
-    busy = true;
+    const k = key ? key() : "";
+    if (busy.has(k)) return;
+    busy.add(k);
     element.setAttribute("aria-busy", "true");
     try {
       await fn();
     } catch (err) {
       notify(err.message, true);
     } finally {
-      busy = false;
-      element.removeAttribute("aria-busy");
+      busy.delete(k);
+      if (!busy.size) element.removeAttribute("aria-busy");
     }
   });
 }

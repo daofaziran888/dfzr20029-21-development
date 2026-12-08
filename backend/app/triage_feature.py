@@ -61,6 +61,14 @@ class SentimentInput(BaseModel):
 class SentimentReview(BaseModel):
     label: str
     confidence_correction: float | None = None
+    # 办理人标识：已认领的记录只允许认领人改动，其他人只读
+    handler: str | None = None
+    # 客户端生成的请求号：网络中断后按原号重试返回同一张回执，不重复入账
+    request_id: str | None = None
+
+
+class ClaimInput(BaseModel):
+    handler: str = Field(min_length=1, max_length=200)
 
 
 def connect():
@@ -78,7 +86,28 @@ def connect():
         "reviewed TEXT, "
         "confidence_correction REAL)"
     )
+    # 兼容已有库：补齐办理归属与回执幂等列
+    columns = {row[1] for row in db.execute("PRAGMA table_info(feedback)")}
+    if "owner" not in columns:
+        db.execute("ALTER TABLE feedback ADD COLUMN owner TEXT")
+    if "request_id" not in columns:
+        db.execute("ALTER TABLE feedback ADD COLUMN request_id TEXT")
+    db.commit()
     return db
+
+
+def receipt_of(row, *, request_id=None, duplicate=False):
+    """复核回执：编号、标签、办理归属都来自同一条记录，保证两处对得上。"""
+    return dict(
+        id=row["id"],
+        reviewed=row["reviewed"],
+        owner=row["owner"],
+        request_id=request_id if request_id is not None else row["request_id"],
+        original_suggested=row["suggested"],
+        original_score=row["score"],
+        corrected=(row["suggested"] != row["reviewed"]),
+        duplicate=duplicate,
+    )
 
 
 def tokens(text):
@@ -185,6 +214,8 @@ def predict(item: SentimentInput):
             example=source,
             reviewed=None,
             confidence_correction=None,
+            owner=None,
+            request_id=None,
         )
 
 
@@ -228,17 +259,47 @@ def review(item_id: int, item: SentimentReview):
         row = db.execute("SELECT * FROM feedback WHERE id=?", (item_id,)).fetchone()
         if not row:
             raise HTTPException(404, "反馈不存在")
+        # 幂等回执：同一请求号重复提交（故障中断后按原号重试）直接返回原回执，
+        # 不重复入账；同号不同标签说明客户端状态错乱，拒绝。
+        if item.request_id and row["request_id"] == item.request_id:
+            if row["reviewed"] != item.label:
+                raise HTTPException(409, "该请求号已生成其他标签的复核回执")
+            return receipt_of(row, duplicate=True)
+        # 审核归属：已被他人接手的记录只读，不能改动原办理人的签名
+        owner = row["owner"]
+        if owner and owner != item.handler:
+            raise HTTPException(403, f"该笔已由 {owner} 接手办理，当前仅可查看回执")
+        # 受控入口：未认领的记录保存即认领，仍按记录原号入账
+        new_owner = owner or item.handler
         db.execute(
-            "UPDATE feedback SET reviewed=?, confidence_correction=? WHERE id=?",
-            (item.label, item.confidence_correction, item_id),
+            "UPDATE feedback SET reviewed=?, confidence_correction=?, owner=?, request_id=? WHERE id=?",
+            (item.label, item.confidence_correction, new_owner, item.request_id, item_id),
         )
-        return dict(
-            id=item_id,
-            reviewed=item.label,
-            original_suggested=row["suggested"],
-            original_score=row["score"],
-            corrected=(row["suggested"] != item.label),
-        )
+        saved = db.execute("SELECT * FROM feedback WHERE id=?", (item_id,)).fetchone()
+        return receipt_of(saved)
+
+
+@router.post("/{item_id}/claim")
+def claim(item_id: int, item: ClaimInput):
+    """认领复核任务：同时认领只有一方取得处理权，另一方只能查看回执。"""
+    with closing(connect()) as db, db:
+        row = db.execute("SELECT * FROM feedback WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "反馈不存在")
+        owner = row["owner"]
+        if owner and owner != item.handler:
+            raise HTTPException(409, f"该笔已由 {owner} 接手办理")
+        if not owner:
+            cursor = db.execute(
+                "UPDATE feedback SET owner=? WHERE id=? AND owner IS NULL",
+                (item.handler, item_id),
+            )
+            if cursor.rowcount == 0:
+                current = db.execute(
+                    "SELECT owner FROM feedback WHERE id=?", (item_id,)
+                ).fetchone()
+                raise HTTPException(409, f"该笔已由 {current['owner']} 接手办理")
+        return dict(id=item_id, owner=item.handler, held=True, reviewed=row["reviewed"])
 
 
 @router.get("/stats")
@@ -259,3 +320,13 @@ def triage_stats():
             "review_rate": round(reviewed / total * 100, 1) if total else 0,
             "classification_labels": list(SAMPLES.keys()),
         }
+
+
+@router.get("/{item_id}")
+def get_item(item_id: int):
+    """查询单条反馈：处理权归属与回执状态对双方都可查。"""
+    with closing(connect()) as db:
+        row = db.execute("SELECT * FROM feedback WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "反馈不存在")
+        return dict(row)
